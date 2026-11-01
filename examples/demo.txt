@@ -5,6 +5,7 @@ IP 信誉检测报告  203.0.113.88
 ASN / 组织  : AS64513 Example VPN Network
 ISP         : Example VPN Network
 网络类型    : VPN
+IP 类型     : VPN
 ------------------------------------------------------------
 代理 Proxy  : 是    VPN: 是    托管 Hosting: 否
 移动网络    : 否    Tor: 未知
