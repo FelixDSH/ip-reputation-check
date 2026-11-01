@@ -1,6 +1,7 @@
 ﻿============================================================
 IP 信誉检测报告  203.0.113.88
 ============================================================
+查询时间    : 2026-11-01T22:13:16+0800（各源响应时间见 JSON sources.query_time）
 位置        : Japan Kanagawa Kawasaki   时区 Asia/Tokyo
 ASN / 组织  : AS64513 Example VPN Network
 ISP         : Example VPN Network
