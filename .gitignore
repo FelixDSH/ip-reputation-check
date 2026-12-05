@@ -14,11 +14,20 @@ dist/
 data/
 *.mmdb
 
+# 本地缓存、历史与导出报告（含查询过的 IP / 出口记录，勿入库）
+.ipcheck_cache.json
+.ipcheck_history.jsonl
+*.tmp
+report.html
+report.md
+result.csv
+
 # OS
 .DS_Store
 Thumbs.db
 
-# 本地 key
+# 本地 key / 凭据
 .env
+.env.*
 *.key
 config.local.json

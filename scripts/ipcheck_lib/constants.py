@@ -1,49 +1,30 @@
 ﻿# -*- coding: utf-8 -*-
-# 由 tools/make_pkg.py 从 ipcheck.py 自动拆分生成，请勿手改结构注释。
-import argparse
-import concurrent.futures as cf
-import csv
-import json
-import os
-import re
-import socket
-import ssl
-import sys
-import tempfile
-import threading
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
+"""constants.py — 常量、权重、数据源等级与字段适用表。"""
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/125.0 Safari/537.36")
 
-VERSION = "1.0.15"
+VERSION = "2.0.0"
 
 DEFAULT_TIMEOUT = 12
 
 RISK_W_PROXY = 30
-
 RISK_W_VPN = 35
-
 RISK_W_HOSTING = 10
-
 RISK_W_TOR = 60
-
 RISK_W_MOBILE = -5
 
 RISK_T_CLEAN = 20
-
 RISK_T_LOW = 50
-
 RISK_T_MEDIUM = 80
 
-CLOUD_HINTS = ("amazon", "aws", "google", "microsoft", "azure", "digitalocean",
-               "linode", "akamai", "cloudflare", "ovh", "hetzner", "vultr",
-               "alibaba", "aliyun", "tencent", "oracle", "gcore", "leaseweb",
-               "choopa", "contabo", "hosting", "datacenter", "data center",
-               "server", "colo")
+CLOUD_HINTS = (
+    "amazon", "aws", "google", "microsoft", "azure", "digitalocean",
+    "linode", "akamai", "cloudflare", "ovh", "hetzner", "vultr",
+    "alibaba", "aliyun", "tencent", "oracle", "gcore", "leaseweb",
+    "choopa", "contabo", "hosting", "datacenter", "data center",
+    "server", "colo",
+)
 
 PLATFORM_PROFILES = {
     "社交媒体(X/FB/IG/TikTok)": {"hosting": 45, "proxy": 45, "vpn": 45, "tor": 85,
@@ -92,6 +73,7 @@ SERVICE_REGIONS = {
 
 SOURCE_LABEL = {
     "ipinfo": "ipinfo.io", "ipapi": "ip-api.com", "ipwhois": "ipwho.is",
+    "ipquery": "ipquery.io",
     "proxycheck": "proxycheck.io", "scamalytics": "scamalytics.com",
     "iphub": "iphub.info", "abuseipdb": "abuseipdb.com",
     "stopforumspam": "stopforumspam.com", "blocklistde": "blocklist.de",
@@ -104,7 +86,7 @@ SOURCE_TIER = {
     "ipinfo": "A", "spamhaus": "A", "virustotal": "A", "maxmind": "A", "dbip": "A",
     "rdap": "A", "ripe_bgp": "A", "tor_exit": "A",
     "ipapi": "B", "proxycheck": "B", "blocklistde": "B",
-    "ipwhois": "C", "iphub": "C", "scamalytics": "C",
+    "ipwhois": "C", "ipquery": "C", "iphub": "C", "scamalytics": "C",
     "abuseipdb": "C", "stopforumspam": "C", "ipsum": "C",
 }
 
@@ -112,13 +94,14 @@ TIER_WEIGHT = {"A": 3, "B": 2, "C": 1}
 
 # 按字段指定"适用来源"（字段级用途，而非全局权威排名）
 FIELD_SOURCES = {
-    "geo": ["maxmind", "dbip", "ipinfo", "ipapi", "ipwhois"],
-    "proxy": ["proxycheck", "iphub", "ipapi"],
-    "vpn": ["proxycheck", "iphub"],
-    "hosting": ["ipapi", "proxycheck", "iphub"],
-    "tor": ["tor_exit", "abuseipdb", "iphub"],
+    "geo": ["maxmind", "dbip", "ipinfo", "ipapi", "ipwhois", "ipquery"],
+    "proxy": ["proxycheck", "iphub", "ipapi", "ipquery"],
+    "vpn": ["proxycheck", "iphub", "ipquery"],
+    "hosting": ["ipapi", "proxycheck", "iphub", "ipquery"],
+    "tor": ["tor_exit", "abuseipdb", "iphub", "ipquery"],
     "abuse": ["spamhaus", "virustotal", "abuseipdb", "stopforumspam", "blocklistde", "ipsum"],
 }
+
 FIELD_APPLICABILITY = {
     "geo": "地理数据库(定位，非物理位置)",
     "proxy": "代理数据库标签(非实测；标记为VPN≠实际是VPN)",
@@ -141,22 +124,11 @@ CLOUD_ASN_MAP = {
 
 DECISION_LABEL = {"ok": "✅ 较适合", "warn": "⚠️ 谨慎", "no": "⛔ 风险高"}
 
-
-__all__ = ['UA', 'VERSION', 'DEFAULT_TIMEOUT', 'RISK_W_PROXY', 'RISK_W_VPN', 'RISK_W_HOSTING', 'RISK_W_TOR', 'RISK_W_MOBILE', 'RISK_T_CLEAN', 'RISK_T_LOW', 'RISK_T_MEDIUM', 'CLOUD_HINTS', 'PLATFORM_PROFILES', 'AI_RESTRICTED', 'PLATFORMS', 'SERVICE_REGIONS', 'SOURCE_LABEL', 'SOURCE_TIER', 'TIER_WEIGHT', 'DECISION_LABEL', 'CLOUD_ASN_MAP', 'FIELD_SOURCES', 'FIELD_APPLICABILITY']
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+__all__ = [
+    "UA", "VERSION", "DEFAULT_TIMEOUT",
+    "RISK_W_PROXY", "RISK_W_VPN", "RISK_W_HOSTING", "RISK_W_TOR", "RISK_W_MOBILE",
+    "RISK_T_CLEAN", "RISK_T_LOW", "RISK_T_MEDIUM",
+    "CLOUD_HINTS", "PLATFORM_PROFILES", "AI_RESTRICTED", "PLATFORMS", "SERVICE_REGIONS",
+    "SOURCE_LABEL", "SOURCE_TIER", "TIER_WEIGHT", "DECISION_LABEL",
+    "CLOUD_ASN_MAP", "FIELD_SOURCES", "FIELD_APPLICABILITY",
+]

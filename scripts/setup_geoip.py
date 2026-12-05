@@ -11,9 +11,9 @@ MaxMind GeoLite2 是最权威的免费地理库，但需要：
 
 注册/获取 key： https://www.maxmind.com/en/geolite2/signup  →  My Account → Manage License Keys
 
-用法：
-  python scripts/setup_geoip.py --license-key YOUR_KEY
+用法（推荐用环境变量传 key，避免留在 shell 历史与进程列表中）：
   set MAXMIND_LICENSE_KEY=YOUR_KEY & python scripts/setup_geoip.py
+  python scripts/setup_geoip.py --license-key YOUR_KEY
 可选：
   --edition GeoLite2-City（默认，含城市） 或 GeoLite2-Country（更小）
   --out data（默认仓库 data/ 目录）
@@ -23,17 +23,22 @@ MaxMind GeoLite2 是最权威的免费地理库，但需要：
 import argparse
 import io
 import os
+import ssl
 import sys
 import tarfile
 import urllib.parse
 import urllib.request
 
-UA = "ipcheck-setup/1.0"
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from ipcheck_lib.privacy import redact_secrets  # noqa: E402
+
+UA = "ipcheck-setup/2.0"
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--license-key", default=os.environ.get("MAXMIND_LICENSE_KEY", "").strip())
+    ap.add_argument("--license-key", default=os.environ.get("MAXMIND_LICENSE_KEY", "").strip(),
+                    help="MaxMind License Key（推荐用环境变量 MAXMIND_LICENSE_KEY）")
     ap.add_argument("--edition", default="GeoLite2-City",
                     choices=["GeoLite2-City", "GeoLite2-Country"])
     ap.add_argument("--out", default=os.path.normpath(
@@ -42,7 +47,7 @@ def main():
 
     if not args.license_key:
         print("缺少 License Key。请到 https://www.maxmind.com/en/geolite2/signup 注册获取，"
-              "然后 --license-key YOUR_KEY 或设 MAXMIND_LICENSE_KEY。")
+              "然后设 MAXMIND_LICENSE_KEY 或传 --license-key YOUR_KEY。")
         return 2
 
     qs = urllib.parse.urlencode({
@@ -53,10 +58,11 @@ def main():
     print("[1/3] 下载 %s ..." % args.edition)
     req = urllib.request.Request(url, headers={"User-Agent": UA})
     try:
-        with urllib.request.urlopen(req, timeout=120) as r:
+        with urllib.request.urlopen(req, timeout=120, context=ssl.create_default_context()) as r:
             data = r.read()
     except Exception as e:  # noqa: BLE001
-        print("下载失败：%s\n（检查 License Key 是否正确、是否有 %s 权限）" % (e, args.edition))
+        safe_err = redact_secrets(str(e), extra_secrets=(args.license_key,))
+        print("下载失败：%s\n（检查 License Key 是否正确、是否有 %s 权限）" % (safe_err, args.edition))
         return 1
     print("      下载 %.1f MB" % (len(data) / 1048576))
 
@@ -65,7 +71,7 @@ def main():
     found = None
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
         for m in tar.getmembers():
-            if m.name.endswith(".mmdb"):
+            if m.isfile() and m.name.endswith(".mmdb"):
                 f = tar.extractfile(m)
                 if not f:
                     continue

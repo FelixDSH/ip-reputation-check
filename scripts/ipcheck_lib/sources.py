@@ -1,35 +1,34 @@
 ﻿# -*- coding: utf-8 -*-
-# 由 tools/make_pkg.py 从 ipcheck.py 自动拆分生成，请勿手改结构注释。
-import argparse
-import concurrent.futures as cf
-import csv
-import json
+"""sources.py — 18 个 IP 情报源适配器与上游契约校验。"""
+import ipaddress
 import os
 import re
+import shutil
 import socket
-import ssl
-import sys
-import tempfile
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
-from ipcheck_lib.constants import *  # noqa: F401,F403
-from ipcheck_lib.http import *  # noqa: F401,F403
 
-ALL_SOURCES = ["ipinfo", "ipapi", "ipwhois", "proxycheck", "scamalytics",
-               "iphub", "abuseipdb", "stopforumspam", "blocklistde", "ipsum",
-               "spamhaus", "virustotal", "dbip", "maxmind",
-               "rdap", "ripe_bgp", "tor_exit"]
+from ipcheck_lib.http import _j, _to_int, http_get, http_post_json, is_strict_tls
+from ipcheck_lib.privacy import private_cache_dir, redact_secrets, write_private_file
+
+ALL_SOURCES = [
+    "ipinfo", "ipapi", "ipwhois", "ipquery", "proxycheck", "scamalytics",
+    "iphub", "abuseipdb", "stopforumspam", "blocklistde", "ipsum",
+    "spamhaus", "virustotal", "dbip", "maxmind",
+    "rdap", "ripe_bgp", "tor_exit",
+]
+
 
 def src_ipinfo(ip, timeout):
     token = os.environ.get("IPINFO_TOKEN", "").strip()
-    q = "/json" + (("?token=" + urllib.parse.quote(token)) if token else "")
-    _, txt = http_get("https://ipinfo.io/%s%s" % (ip, q), timeout=timeout)
+    headers = {"Authorization": "Bearer " + token} if token else None
+    _, txt = http_get("https://ipinfo.io/%s/json" % urllib.parse.quote(ip, safe=":"),
+                      headers=headers, timeout=timeout)
     d = _j(txt)
     if "bogon" in d or d.get("error"):
-        raise RuntimeError(d.get("error", {}).get("message") if isinstance(d.get("error"), dict) else d.get("error") or "bogon")
+        err = d.get("error", {}).get("message") if isinstance(d.get("error"), dict) else d.get("error")
+        raise RuntimeError(redact_secrets(err or "bogon"))
     lat, lon = (None, None)
     if d.get("loc") and "," in d["loc"]:
         lat, lon = d["loc"].split(",", 1)
@@ -39,6 +38,7 @@ def src_ipinfo(ip, timeout):
         "timezone": d.get("timezone"), "asn_org": d.get("org"),
         "hostname": d.get("hostname"),
     }
+
 
 def src_ipapi(ip, timeout):
     fields = ("status,message,country,countryCode,regionName,city,lat,lon,"
@@ -58,6 +58,7 @@ def src_ipapi(ip, timeout):
         "mobile": d.get("mobile"),
     }
 
+
 def src_ipwhois(ip, timeout):
     _, txt = http_get("https://ipwho.is/%s" % ip, timeout=timeout)
     d = _j(txt)
@@ -73,13 +74,65 @@ def src_ipwhois(ip, timeout):
         "asn": conn.get("asn"), "domain": conn.get("domain"),
     }
 
+
+def src_ipquery(ip, timeout):
+    """免 key 纯 HTTPS 源：ipquery.io（地理 + ASN + datacenter/vpn/proxy/mobile/tor 标签）。"""
+    _, txt = http_get("https://api.ipquery.io/%s" % urllib.parse.quote(ip, safe=":"),
+                      timeout=timeout)
+    d = _j(txt)
+    if not isinstance(d, dict) or not d:
+        raise RuntimeError("ipquery 空/非对象响应")
+    if d.get("error"):
+        raise RuntimeError(str(d.get("error")))
+    resp_ip = d.get("ip")
+    if resp_ip:
+        try:
+            if ipaddress.ip_address(resp_ip) != ipaddress.ip_address(ip):
+                raise RuntimeError("ipquery 返回 IP 不匹配（%s != %s）" % (resp_ip, ip))
+        except ValueError:
+            raise RuntimeError("ipquery 返回非法 IP 字段")
+    loc = d.get("location") if isinstance(d.get("location"), dict) else {}
+    isp_d = d.get("isp") if isinstance(d.get("isp"), dict) else {}
+    risk = d.get("risk") if isinstance(d.get("risk"), dict) else {}
+    if not loc and not risk and not isp_d:
+        raise RuntimeError("ipquery 缺少 location/risk/isp 字段")
+    asn = isp_d.get("asn")
+    org = isp_d.get("org")
+    asn_org = ("%s %s" % (asn, org)).strip() if (asn or org) else None
+    return {
+        "country": loc.get("country"),
+        "country_code": loc.get("country_code"),
+        "region": loc.get("state"),
+        "city": loc.get("city"),
+        "lat": loc.get("latitude"),
+        "lon": loc.get("longitude"),
+        "timezone": loc.get("timezone"),
+        "isp": isp_d.get("isp"),
+        "org": org,
+        "asn": asn,
+        "asn_org": asn_org,
+        "proxy": risk.get("is_proxy"),
+        "vpn": risk.get("is_vpn"),
+        "hosting": risk.get("is_datacenter"),
+        "mobile": risk.get("is_mobile"),
+        "tor": risk.get("is_tor"),
+        "risk": _to_int(risk.get("risk_score")),
+    }
+
+
 def src_proxycheck(ip, timeout):
-    url = "https://proxycheck.io/v2/%s?vpn=1&asn=1&risk=1" % ip
+    url = "https://proxycheck.io/v2/%s?vpn=1&asn=1&risk=1" % urllib.parse.quote(ip, safe=":")
     _, txt = http_get(url, timeout=timeout)
     d = _j(txt)
     if d.get("status") != "ok":
         raise RuntimeError(d.get("message") or "query failed")
     node = d.get(ip) or {}
+    if not node:
+        try:
+            norm = ipaddress.ip_address(ip).compressed
+            node = d.get(norm) or {}
+        except ValueError:
+            pass
     if not node:
         # proxycheck 有时把结果放在第一个非 status 键
         for k, v in d.items():
@@ -103,10 +156,13 @@ def src_proxycheck(ip, timeout):
         "hosting": (str(ptype).lower() in ("hosting", "business")) if ptype else None,
     }
 
-_SCAM_BLOCK_MARKERS = ("just a moment", "cf-chl", "challenge-platform", "attention required",
-                       "captcha", "access denied", "has been denied", "request blocked", "blocked",
-                       "not available in your region", "unavailable in your region",
-                       "enable javascript and cookies", "are you a robot")
+
+_SCAM_BLOCK_MARKERS = (
+    "just a moment", "cf-chl", "challenge-platform", "attention required",
+    "captcha", "access denied", "has been denied", "request blocked", "blocked",
+    "not available in your region", "unavailable in your region",
+    "enable javascript and cookies", "are you a robot",
+)
 
 
 def parse_scamalytics_html(txt, ip=None):
@@ -133,8 +189,11 @@ def src_scamalytics(ip, timeout):
     key = os.environ.get("SCAMALYTICS_KEY", "").strip()
     if user and key:
         url = ("https://api11.scamalytics.com/v3/%s/?key=%s&ip=%s"
-               % (urllib.parse.quote(user), urllib.parse.quote(key), ip))
-        _, txt = http_get(url, timeout=timeout)
+               % (urllib.parse.quote(user), urllib.parse.quote(key), urllib.parse.quote(ip, safe=":")))
+        try:
+            _, txt = http_get(url, timeout=timeout)
+        except Exception as e:  # noqa: BLE001
+            raise RuntimeError(redact_secrets(str(e), extra_secrets=(key, user)))
         d = _j(txt)
         sc = (d.get("scamalytics") or d.get("score") or {})
         score = _to_int(sc.get("scamalytics_score", d.get("scamalytics_score")))
@@ -143,9 +202,10 @@ def src_scamalytics(ip, timeout):
             raise RuntimeError("API 返回 Fraud Score 越界(%s)" % score)
         return {"fraud_score": score, "risk": risk, "via": "api"}
 
-    _, txt = http_get("https://scamalytics.com/ip/%s" % ip, timeout=timeout,
-                      headers={"Accept": "text/html"})
+    _, txt = http_get("https://scamalytics.com/ip/%s" % urllib.parse.quote(ip, safe=":"),
+                      timeout=timeout, headers={"Accept": "text/html"})
     return parse_scamalytics_html(txt, ip)
+
 
 def src_iphub(ip, timeout):
     """有 key 走官方 v2 API；无 key 走网站游客接口 POST /api/lookup/ip。
@@ -154,7 +214,7 @@ def src_iphub(ip, timeout):
     api_err = None
     if key:
         try:
-            _, txt = http_get("https://v2.api.iphub.info/ip/%s" % ip,
+            _, txt = http_get("https://v2.api.iphub.info/ip/%s" % urllib.parse.quote(ip, safe=":"),
                               headers={"X-Key": key}, timeout=timeout)
             d = _j(txt)
             if d.get("error"):
@@ -168,7 +228,7 @@ def src_iphub(ip, timeout):
                 "asn": d.get("asn"), "via": "api",
             }
         except Exception as e:  # noqa: BLE001
-            api_err = e  # 有 key 但失败则回退游客接口
+            api_err = redact_secrets(str(e), extra_secrets=(key,))
 
     token = os.environ.get("IPHUB_TURNSTILE_TOKEN", "").strip() or None
     body = {"ip": ip, "apiKeyID": "guest", "cf-turnstile-response": token}
@@ -194,11 +254,12 @@ def src_iphub(ip, timeout):
         }
     if d.get("captchaRequired"):
         hint = ("需人机验证(Turnstile)：配 IPHUB_API_KEY，或运行 scripts/iphub_browser.py <IP>，"
-                "或设 IPHUB_TURNSTILE_TOKEN（详见 README「人机验证」）")
+                "或设 IPHUB_TURNSTILE_TOKEN（详见 README）")
         if api_err:
             hint += "（注：提供的 API Key 调用失败：%s）" % api_err
         raise RuntimeError(hint)
-    raise RuntimeError(d.get("error") or d.get("message") or "iphub 查询失败")
+    raise RuntimeError(redact_secrets(d.get("error") or d.get("message") or "iphub 查询失败"))
+
 
 def src_abuseipdb(ip, timeout):
     key = os.environ.get("ABUSEIPDB_API_KEY", "").strip()
@@ -220,9 +281,10 @@ def src_abuseipdb(ip, timeout):
         "is_tor": d.get("isTor"),
     }
 
+
 def src_stopforumspam(ip, timeout):
     """免 key：垃圾信息/滥用举报频率。"""
-    _, txt = http_get("https://api.stopforumspam.org/api?ip=%s&json" % ip,
+    _, txt = http_get("https://api.stopforumspam.org/api?ip=%s&json" % urllib.parse.quote(ip),
                       timeout=timeout)
     d = _j(txt)
     if not isinstance(d, dict) or d.get("success") not in (1, "1", True):
@@ -240,74 +302,72 @@ def src_stopforumspam(ip, timeout):
 
 def src_blocklistde(ip, timeout):
     """免 key：blocklist.de 攻击举报数。"""
-    _, txt = http_get("https://api.blocklist.de/api.php?ip=%s&format=json" % ip,
+    _, txt = http_get("https://api.blocklist.de/api.php?ip=%s&format=json" % urllib.parse.quote(ip),
                       timeout=timeout)
     d = _j(txt)
     if not isinstance(d, dict) or ("attacks" not in d and "reports" not in d):
         raise RuntimeError("blocklist.de 响应缺少 attacks/reports")
     return {"attacks": _to_int(d.get("attacks")), "reports": _to_int(d.get("reports"))}
 
-_IPSUM_LOCK = None
 
+_IPSUM_LOCK = threading.Lock()
 _IPSUM_DATA = None
-
 _IPSUM_TS = 0.0
-
 _IPSUM_TTL = 12 * 3600
+
 
 def _iso(ts):
     return time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(ts))
 
 
 def _looks_ip(s):
-    from ipaddress import ip_address
     try:
-        ip_address((s or "").strip())
+        ipaddress.ip_address((s or "").strip())
         return True
     except ValueError:
         return False
 
 
 def _load_ipsum(timeout, refresh=False):
-    """下载并缓存 IPsum 名单。返回 (data, 名单实际取得时间ts)。refresh=True 强制重取名单。"""
+    """下载并缓存 IPsum 名单到用户私有目录（不再写全局 /tmp）。线程安全。"""
     global _IPSUM_DATA, _IPSUM_TS
-    now = time.time()
-    if not refresh and _IPSUM_DATA is not None and now - _IPSUM_TS < _IPSUM_TTL:
-        return _IPSUM_DATA, _IPSUM_TS
-    cache = os.path.join(tempfile.gettempdir(), "ipcheck_ipsum.txt")
-    text = None
-    ts = None
-    if not refresh and os.path.exists(cache) and now - os.path.getmtime(cache) < _IPSUM_TTL:
-        try:
-            with open(cache, "r", encoding="utf-8") as f:
-                text = f.read()
-            ts = os.path.getmtime(cache)
-        except Exception:
-            text = None
-    if text is None:
-        _, text = http_get("https://raw.githubusercontent.com/stamparm/ipsum/master/ipsum.txt",
-                           timeout=max(timeout, 30))
-        ts = now
-        try:
-            with open(cache, "w", encoding="utf-8") as f:
-                f.write(text)
-        except Exception:
-            pass
-    data = {}
-    for line in text.splitlines():
-        if not line or line.startswith("#"):
-            continue
-        parts = line.split()
-        if len(parts) >= 2:
+    with _IPSUM_LOCK:
+        now = time.time()
+        if not refresh and _IPSUM_DATA is not None and now - _IPSUM_TS < _IPSUM_TTL:
+            return _IPSUM_DATA, _IPSUM_TS
+        cache = os.path.join(private_cache_dir(), "ipcheck_ipsum.txt")
+        text = None
+        ts = None
+        if not refresh and os.path.exists(cache) and now - os.path.getmtime(cache) < _IPSUM_TTL:
             try:
-                data[parts[0]] = int(parts[1])
-            except ValueError:
+                with open(cache, "r", encoding="utf-8") as f:
+                    text = f.read()
+                ts = os.path.getmtime(cache)
+            except Exception:
+                text = None
+        if text is None:
+            _, text = http_get("https://raw.githubusercontent.com/stamparm/ipsum/master/ipsum.txt",
+                               timeout=max(timeout, 30))
+            ts = now
+            try:
+                write_private_file(cache, text)
+            except Exception:
+                pass
+        data = {}
+        for line in text.splitlines():
+            if not line or line.startswith("#"):
                 continue
-    low = text[:300].lower()
-    if "<html" in low or "<!doctype" in low or not data:
-        raise RuntimeError("IPsum 名单异常(HTML/错误页或空)，本次不采信")
-    _IPSUM_DATA, _IPSUM_TS = data, ts
-    return data, ts
+            parts = line.split()
+            if len(parts) >= 2:
+                try:
+                    data[parts[0]] = int(parts[1])
+                except ValueError:
+                    continue
+        low = text[:300].lower()
+        if "<html" in low or "<!doctype" in low or not data:
+            raise RuntimeError("IPsum 名单异常(HTML/错误页或空)，本次不采信")
+        _IPSUM_DATA, _IPSUM_TS = data, ts
+        return data, ts
 
 
 def src_ipsum(ip, timeout, refresh=False):
@@ -317,9 +377,9 @@ def src_ipsum(ip, timeout, refresh=False):
     return {"listed": score is not None, "score": score or 0, "total_ips": len(data),
             "list_fetched_at": _iso(ts), "from_list_cache": (time.time() - ts) > 5}
 
+
 def _dns_query_a(name, timeout):
     """在独立线程里做 DNS A 查询并限时等待，避免改全局 socket 超时（线程安全）。"""
-    import threading
     box = {}
 
     def worker():
@@ -337,8 +397,9 @@ def _dns_query_a(name, timeout):
         raise box["e"]
     raise socket.timeout("dns timeout")
 
+
 def _doh_query_a(name, timeout):
-    """公共 DoH 查 A（系统 DNS 被 Fake-IP 劫持时兜底）。返回 ('a', ip) / ('nxdomain', None) / (None, None)。"""
+    """公共 DoH 查 A（系统 DNS 被 Fake-IP 劫持或严格 TLS 模式时使用）。"""
     q = urllib.parse.quote(name)
     endpoints = [
         ("https://dns.google/resolve?name=%s&type=A" % q, "application/dns-json"),
@@ -358,20 +419,43 @@ def _doh_query_a(name, timeout):
     return None, None
 
 
+def _classify_spamhaus_answer(ans, via):
+    malicious_codes = {"127.0.0.2": "SBL", "127.0.0.3": "XBL/CSS", "127.0.0.9": "DROP"}
+    policy_codes = {"127.0.0.4": "PBL", "127.0.0.5": "PBL", "127.0.0.6": "PBL",
+                    "127.0.0.7": "PBL", "127.0.0.10": "PBL", "127.0.0.11": "PBL"}
+    malicious = policy = False
+    if ans in malicious_codes:
+        zones = [malicious_codes[ans]]
+        malicious = True
+    elif ans in policy_codes:
+        zones = [policy_codes[ans]]
+        policy = True
+    else:
+        zones = ["UNKNOWN"]
+    return {"listed": True, "zones": zones, "malicious": malicious,
+            "policy": policy, "answer": ans, "via": via}
+
+
 def src_spamhaus(ip, timeout):
     """免 key：Spamhaus ZEN DNSBL（SBL/XBL/PBL，权威反垃圾/被入侵源名单）。"""
-    from ipaddress import ip_address
     try:
-        a = ip_address(ip)
+        a = ipaddress.ip_address(ip)
     except ValueError:
         raise RuntimeError("非法 IP")
     if a.version != 4:
         raise RuntimeError("Spamhaus DNSBL 仅支持 IPv4")
     rev = ".".join(reversed(ip.split("."))) + ".zen.spamhaus.org"
+
+    # 严格 TLS 模式：不向本机 UDP DNS 明文发送被查 IP，直接走加密 DoH（仅采信正命中）
+    if is_strict_tls():
+        kind, doh_ip = _doh_query_a(rev, timeout)
+        if kind == "a" and doh_ip and doh_ip.startswith("127.0.0."):
+            return _classify_spamhaus_answer(doh_ip, "doh(严格TLS)")
+        raise RuntimeError("严格 TLS 模式仅通过 DoH 查询且公网解析器否定不具权威性；结果未知（可配 ABUSEIPDB_API_KEY）")
+
     try:
         ans = _dns_query_a(rev, min(timeout, 8))
     except socket.gaierror as e:
-        # 区分「有效否定(NXDOMAIN/NODATA)」与「临时解析失败(EAI_AGAIN/EAI_FAIL 等)」
         code = getattr(e, "errno", None)
         if code is None and getattr(e, "args", None) and isinstance(e.args[0], int):
             code = e.args[0]
@@ -386,7 +470,6 @@ def src_spamhaus(ip, timeout):
     if ans.startswith("127.255.255."):
         raise RuntimeError("Spamhaus 拒绝当前 DNS 出口（公共解析器/超量）；若为 Fake-IP 请关闭或改用 ISP DNS")
     if not ans.startswith("127.0.0."):
-        # 系统 DNS 被 Fake-IP/代理劫持：用 DoH 兜底；只采信"命中"，公网否定不作权威"未上榜"
         kind, doh_ip = _doh_query_a(rev, timeout)
         if kind == "a" and doh_ip and doh_ip.startswith("127.0.0."):
             ans = doh_ip
@@ -397,28 +480,15 @@ def src_spamhaus(ip, timeout):
         else:
             raise RuntimeError("系统DNS为Fake-IP(%s)，公网DoH无法给出权威结论；结果未知"
                                "（关闭 Fake-IP/改用 ISP DNS，或配 ABUSEIPDB_API_KEY）" % ans)
-    # 名单语义区分：SBL/XBL(CSS)/DROP = 实际垃圾邮件/被入侵/攻击源（恶意）；
-    # PBL = 发信策略名单（住宅网络常因不应直发邮件而入列，与网页/账号安全无关，不应判为恶意）。
-    malicious_codes = {"127.0.0.2": "SBL", "127.0.0.3": "XBL/CSS", "127.0.0.9": "DROP"}
-    policy_codes = {"127.0.0.4": "PBL", "127.0.0.5": "PBL", "127.0.0.6": "PBL",
-                    "127.0.0.7": "PBL", "127.0.0.10": "PBL", "127.0.0.11": "PBL"}
-    zones = []
-    malicious = policy = False
-    if ans in malicious_codes:
-        zones = [malicious_codes[ans]]; malicious = True
-    elif ans in policy_codes:
-        zones = [policy_codes[ans]]; policy = True
-    else:
-        zones = ["UNKNOWN"]
-    return {"listed": True, "zones": zones, "malicious": malicious,
-            "policy": policy, "answer": ans, "via": via}
+    return _classify_spamhaus_answer(ans, via)
+
 
 def src_virustotal(ip, timeout):
     """可选 key：VirusTotal 70+ 引擎聚合判定（免费 key 限速 4/分）。"""
     key = os.environ.get("VIRUSTOTAL_API_KEY", "").strip()
     if not key:
         raise RuntimeError("未配置 VIRUSTOTAL_API_KEY（免费注册可查 70+ 引擎）")
-    _, txt = http_get("https://www.virustotal.com/api/v3/ip_addresses/%s" % ip,
+    _, txt = http_get("https://www.virustotal.com/api/v3/ip_addresses/%s" % urllib.parse.quote(ip, safe=":"),
                       headers={"x-apikey": key}, timeout=timeout)
     d = _j(txt).get("data", {}).get("attributes", {})
     st = d.get("last_analysis_stats") or {}
@@ -428,9 +498,11 @@ def src_virustotal(ip, timeout):
         "reputation": d.get("reputation"), "as_owner": d.get("as_owner"),
     }
 
+
 def src_dbip(ip, timeout):
     """免 key：DB-IP 免费 GeoIP API（正规 IP 数据商，地理交叉校验）。"""
-    _, txt = http_get("https://api.db-ip.com/v2/free/%s" % ip, timeout=timeout)
+    _, txt = http_get("https://api.db-ip.com/v2/free/%s" % urllib.parse.quote(ip, safe=":"),
+                      timeout=timeout)
     d = _j(txt)
     if not isinstance(d, dict):
         raise RuntimeError("DB-IP 非对象响应")
@@ -443,10 +515,12 @@ def src_dbip(ip, timeout):
         "region": d.get("stateProv"), "city": d.get("city"),
     }
 
+
 _MMDB_CACHE = {}
 
+
 def _ascii_path(path):
-    """maxminddb 的 C 扩展在 Windows 上无法打开非 ASCII 路径；转 8.3 短路径或拷到临时 ASCII 路径。"""
+    """maxminddb 的 C 扩展在 Windows 上无法打开非 ASCII 路径；转 8.3 短路径或拷到私有 ASCII 路径。"""
     if path.isascii():
         return path
     if os.name == "nt":
@@ -459,14 +533,16 @@ def _ascii_path(path):
         except Exception:
             pass
     try:
-        import tempfile
-        import shutil
-        dst = os.path.join(tempfile.gettempdir(), "ipcheck_geolite.mmdb")
-        if (not os.path.exists(dst)) or os.path.getmtime(dst) < os.path.getmtime(path):
-            shutil.copyfile(path, dst)
-        return dst
+        dst_dir = private_cache_dir()
+        dst = os.path.join(dst_dir, "ipcheck_geolite.mmdb")
+        if dst.isascii():
+            if (not os.path.exists(dst)) or os.path.getmtime(dst) < os.path.getmtime(path):
+                shutil.copyfile(path, dst)
+            return dst
     except Exception:
-        return path
+        pass
+    return path
+
 
 def _maxmind_path():
     p = os.environ.get("GEOIP2_MMDB", "").strip()
@@ -478,6 +554,7 @@ def _maxmind_path():
         if os.path.exists(cand):
             return cand
     return None
+
 
 def src_maxmind(ip, timeout):
     """可选：MaxMind GeoLite2 本地库（最权威地理）。需 .mmdb + maxminddb 库。"""
@@ -510,9 +587,10 @@ def src_maxmind(ip, timeout):
         "asn_org": traits.get("autonomous_system_organization"),
     }
 
+
 def src_rdap(ip, timeout):
     """免 key：RIR RDAP 登记信息。契约：空/错误/范围不覆盖/无 handle 均报错。"""
-    _, txt = http_get("https://rdap.org/ip/%s" % ip,
+    _, txt = http_get("https://rdap.org/ip/%s" % urllib.parse.quote(ip, safe=":"),
                       headers={"Accept": "application/rdap+json"}, timeout=max(timeout, 15))
     d = _j(txt)
     if not isinstance(d, dict) or not d:
@@ -522,9 +600,8 @@ def src_rdap(ip, timeout):
     start, end = d.get("startAddress"), d.get("endAddress")
     if not start or not end:
         raise RuntimeError("RDAP 缺地址范围，无法确认归属")
-    from ipaddress import ip_address
     try:
-        s, e, q = ip_address(start), ip_address(end), ip_address(ip)
+        s, e, q = ipaddress.ip_address(start), ipaddress.ip_address(end), ipaddress.ip_address(ip)
         if s.version != q.version or not (s <= q <= e):
             raise RuntimeError("RDAP 范围不覆盖目标 IP（%s-%s 不含 %s）" % (start, end, ip))
     except ValueError:
@@ -549,7 +626,7 @@ def src_rdap(ip, timeout):
 
 def src_ripe_bgp(ip, timeout):
     """免 key：RIPEstat BGP 路由归属。契约：状态异常/前缀不覆盖/announced 无 ASN 均报错；保留多起源 ASN。"""
-    _, txt = http_get("https://stat.ripe.net/data/prefix-overview/data.json?resource=%s" % ip,
+    _, txt = http_get("https://stat.ripe.net/data/prefix-overview/data.json?resource=%s" % urllib.parse.quote(ip, safe=":"),
                       timeout=timeout)
     raw = _j(txt)
     if not isinstance(raw, dict):
@@ -562,9 +639,8 @@ def src_ripe_bgp(ip, timeout):
     asns = d.get("asns") or []
     if not prefix:
         raise RuntimeError("RIPEstat 缺前缀")
-    from ipaddress import ip_address, ip_network
     try:
-        if ip_address(ip) not in ip_network(prefix, strict=False):
+        if ipaddress.ip_address(ip) not in ipaddress.ip_network(prefix, strict=False):
             raise RuntimeError("BGP 前缀不覆盖目标 IP（%s 不含 %s）" % (prefix, ip))
     except ValueError:
         raise RuntimeError("RIPEstat 前缀非法")
@@ -576,6 +652,7 @@ def src_ripe_bgp(ip, timeout):
             "origin_asn": first.get("asn"), "origin_holder": first.get("holder")}
 
 
+_TOR_LOCK = threading.Lock()
 _TOR_DATA = None
 _TOR_TS = 0.0
 _TOR_TTL = 12 * 3600
@@ -583,24 +660,29 @@ _TOR_TTL = 12 * 3600
 
 def _load_tor(timeout, refresh=False):
     global _TOR_DATA, _TOR_TS
-    now = time.time()
-    if not refresh and _TOR_DATA is not None and now - _TOR_TS < _TOR_TTL:
-        return _TOR_DATA, _TOR_TS
-    _, txt = http_get("https://check.torproject.org/torbulkexitlist", timeout=max(timeout, 20))
-    low = txt[:300].lower()
-    if "<html" in low or "<!doctype" in low:
-        raise RuntimeError("Tor 名单异常(HTML/错误页)，本次不采信")
-    s = set(l.strip() for l in txt.splitlines() if _looks_ip(l))
-    if len(s) < 50:
-        raise RuntimeError("Tor 名单异常(有效 IP 过少:%d)，本次不采信" % len(s))
-    _TOR_DATA, _TOR_TS = s, now
-    return s, now
+    with _TOR_LOCK:
+        now = time.time()
+        if not refresh and _TOR_DATA is not None and now - _TOR_TS < _TOR_TTL:
+            return _TOR_DATA, _TOR_TS
+        _, txt = http_get("https://check.torproject.org/torbulkexitlist", timeout=max(timeout, 20))
+        low = txt[:300].lower()
+        if "<html" in low or "<!doctype" in low:
+            raise RuntimeError("Tor 名单异常(HTML/错误页)，本次不采信")
+        s = set(line.strip() for line in txt.splitlines() if _looks_ip(line))
+        if len(s) < 50:
+            raise RuntimeError("Tor 名单异常(有效 IP 过少:%d)，本次不采信" % len(s))
+        _TOR_DATA, _TOR_TS = s, now
+        return s, now
 
 
 def src_tor_exit(ip, timeout, refresh=False):
     """免 key：Tor 官方出口名单（某时点）。未命中≠不是任何代理。"""
     s, ts = _load_tor(timeout, refresh)
-    return {"is_tor": ip in s, "total": len(s),
+    try:
+        norm = ipaddress.ip_address(ip).compressed
+    except ValueError:
+        norm = ip
+    return {"is_tor": (ip in s) or (norm in s), "total": len(s),
             "list_fetched_at": _iso(ts), "from_list_cache": (time.time() - ts) > 5}
 
 
@@ -608,6 +690,7 @@ SOURCES = {
     "ipinfo": src_ipinfo,
     "ipapi": src_ipapi,
     "ipwhois": src_ipwhois,
+    "ipquery": src_ipquery,
     "proxycheck": src_proxycheck,
     "scamalytics": src_scamalytics,
     "iphub": src_iphub,
@@ -624,14 +707,21 @@ SOURCES = {
     "tor_exit": src_tor_exit,
 }
 
+
 def set_only_sources(names):
     """运行时覆盖启用的源（供 gateway --only 使用）。"""
     global ALL_SOURCES
     ALL_SOURCES = list(names)
 
 
-
-__all__ = ['ALL_SOURCES', 'src_ipinfo', 'src_ipapi', 'src_ipwhois', 'src_proxycheck', 'src_scamalytics', 'src_iphub', 'src_abuseipdb', 'src_stopforumspam', 'src_blocklistde', '_IPSUM_LOCK', '_IPSUM_DATA', '_IPSUM_TS', '_IPSUM_TTL', '_load_ipsum', 'src_ipsum', '_dns_query_a', 'src_spamhaus', 'src_virustotal', 'src_dbip', '_MMDB_CACHE', '_ascii_path', '_maxmind_path', 'src_maxmind', 'src_rdap', 'src_ripe_bgp', '_TOR_DATA', '_TOR_TS', '_TOR_TTL', '_load_tor', 'src_tor_exit', '_iso', '_looks_ip', 'parse_scamalytics_html', '_doh_query_a', 'SOURCES', 'set_only_sources']
-
-
-
+__all__ = [
+    "ALL_SOURCES", "src_ipinfo", "src_ipapi", "src_ipwhois", "src_ipquery",
+    "src_proxycheck", "src_scamalytics", "src_iphub", "src_abuseipdb",
+    "src_stopforumspam", "src_blocklistde", "_IPSUM_LOCK", "_IPSUM_DATA",
+    "_IPSUM_TS", "_IPSUM_TTL", "_load_ipsum", "src_ipsum", "_dns_query_a",
+    "src_spamhaus", "src_virustotal", "src_dbip", "_MMDB_CACHE", "_ascii_path",
+    "_maxmind_path", "src_maxmind", "src_rdap", "src_ripe_bgp", "_TOR_LOCK",
+    "_TOR_DATA", "_TOR_TS", "_TOR_TTL", "_load_tor", "src_tor_exit", "_iso",
+    "_looks_ip", "parse_scamalytics_html", "_doh_query_a", "SOURCES",
+    "set_only_sources",
+]

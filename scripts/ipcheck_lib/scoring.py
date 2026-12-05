@@ -1,29 +1,25 @@
 # -*- coding: utf-8 -*-
-# 由 tools/make_pkg.py 从 ipcheck.py 自动拆分生成，请勿手改结构注释。
-import argparse
+"""scoring.py — 多源证据聚合、置信度分级、IP 类型识别与规则提示分。"""
 import concurrent.futures as cf
-import csv
-import json
-import os
+import ipaddress
 import re
-import socket
-import ssl
-import sys
-import tempfile
-import threading
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
-from ipcheck_lib.constants import *  # noqa: F401,F403
-from ipcheck_lib.http import *  # noqa: F401,F403
-from ipcheck_lib.sources import *  # noqa: F401,F403
-from ipcheck_lib import sources as _sources  # noqa: F401
-from ipcheck_lib import cache as _cache  # noqa: F401
+
+from ipcheck_lib import cache as _cache
+from ipcheck_lib import sources as _sources
+from ipcheck_lib.constants import (
+    AI_RESTRICTED, CLOUD_ASN_MAP, CLOUD_HINTS, DECISION_LABEL,
+    DEFAULT_TIMEOUT, FIELD_APPLICABILITY, FIELD_SOURCES, PLATFORM_PROFILES,
+    PLATFORMS, RISK_T_CLEAN, RISK_T_LOW, RISK_T_MEDIUM, RISK_W_HOSTING,
+    RISK_W_MOBILE, RISK_W_PROXY, RISK_W_TOR, RISK_W_VPN, SOURCE_LABEL,
+    SOURCE_TIER, TIER_WEIGHT,
+)
+from ipcheck_lib.http import _pick, _to_int
+
 
 def _coherent_geo(sources):
     """从单一来源取一整套地理字段，避免跨源拼接导致的不一致。"""
-    order = ["maxmind", "ipapi", "dbip", "ipinfo", "ipwhois", "proxycheck"]
+    order = ["maxmind", "ipapi", "dbip", "ipinfo", "ipwhois", "ipquery", "proxycheck"]
     for s in order:
         d = sources.get(s) or {}
         if d.get("country") and (d.get("city") or d.get("region")):
@@ -36,7 +32,6 @@ def _coherent_geo(sources):
                 "timezone": d.get("timezone"),
                 "geo_source": SOURCE_LABEL.get(s, s),
             }
-    # 兜底：字段级拼接
     return {
         "country": _pick(*[sources.get(s, {}).get("country") for s in order]),
         "country_code": _pick(*[sources.get(s, {}).get("country_code") for s in order]),
@@ -48,8 +43,9 @@ def _coherent_geo(sources):
         "geo_source": None,
     }
 
+
 def _vote(conflicts, flag_name, votes):
-    """布尔结论。与 _conf_bool 共用同一「源等级加权多数」判决，保证值=置信度值（不再主结论/置信度打架）。"""
+    """布尔结论。与 _conf_bool 共用同一「源等级加权多数」判决，保证值=置信度值。"""
     known = [(s, v) for s, v in votes if v is not None]
     if not known:
         return None
@@ -61,6 +57,7 @@ def _vote(conflicts, flag_name, votes):
         conflicts.append("%s 源间不一致（%s），按加权多数采用「%s」（置信度:%s）"
                          % (flag_name, detail, "是" if val else "否", lvl_cn))
     return val
+
 
 def _conf_bool(votes):
     """布尔型结论的置信度：按源等级加权求一致度。"""
@@ -80,17 +77,17 @@ def _conf_bool(votes):
         lvl = "low"
     tw_false = tw - tw_true
     if tw_true == tw_false:
-        val = known[0][1]          # 平票取优先源（votes 已按可信度排序）
+        val = known[0][1]
     else:
         val = tw_true > tw_false
     support = [SOURCE_LABEL.get(s, s) for s, v in known if v == val]
     oppose = [SOURCE_LABEL.get(s, s) for s, v in known if v != val]
     # 临时保守规则：独立性未知，B/C 源数量一致不自动升为"高"；需 A 级来源也支持该值。
-    # 注意：这只是评级限制，**并不等于已解决来源独立性问题**（A 只是工具自定等级，不代表来源独立）。
     if lvl == "high" and not any(SOURCE_TIER.get(s) == "A" for s, v in known if v == val):
         lvl = "medium"
     return {"level": lvl, "n": n, "value": val, "support": support,
             "oppose": oppose, "independence": "unknown"}
+
 
 def _conf_cat(votes):
     """类别型结论（如国家）的置信度：按源等级加权求众数占比。"""
@@ -112,12 +109,11 @@ def _conf_cat(votes):
         lvl = "low"
     support = [SOURCE_LABEL.get(s, s) for s, v in known if v == val]
     oppose = [SOURCE_LABEL.get(s, s) for s, v in known if v != val]
-    # 临时保守规则：独立性未知，B/C 源数量一致不自动升为"高"；需 A 级来源也支持该值。
-    # 注意：这只是评级限制，**并不等于已解决来源独立性问题**（A 只是工具自定等级，不代表来源独立）。
     if lvl == "high" and not any(SOURCE_TIER.get(s) == "A" for s, v in known if v == val):
         lvl = "medium"
     return {"level": lvl, "n": n, "value": val, "support": support,
             "oppose": oppose, "independence": "unknown"}
+
 
 def _platform_level(score):
     if score < 25:
@@ -126,11 +122,10 @@ def _platform_level(score):
         return "medium", "🟡 谨慎"
     return "high", "🔴 易触发风控"
 
+
 def _platform_fit(flags, geo, net, scores, ip_type=""):
     """基于 IP 画像给各平台类别的「可用度风险」启发式评分。"""
-    abuse_hit = bool(scores.get("spamhaus_malicious")) or \
-        (scores.get("vt_malicious") or 0) > 0 or \
-        (scores.get("abuse_confidence") or 0) >= 25 or bool(scores.get("ipsum_listed"))
+    abuse_hit = _abuse_hit(scores)
     cc = (geo.get("country_code") or "").upper()
     asn_low = (net.get("asn_org") or "").lower()
     hosting = flags.get("hosting") if flags.get("hosting") is not None else any(k in asn_low for k in CLOUD_HINTS)
@@ -139,19 +134,26 @@ def _platform_fit(flags, geo, net, scores, ip_type=""):
         score = 0
         reasons = []
         if hosting:
-            score += w.get("hosting", 0); reasons.append("机房/托管")
+            score += w.get("hosting", 0)
+            reasons.append("机房/托管")
         if flags.get("proxy"):
-            score += w.get("proxy", 0); reasons.append("代理")
+            score += w.get("proxy", 0)
+            reasons.append("代理")
         if flags.get("vpn"):
-            score += w.get("vpn", 0); reasons.append("VPN")
+            score += w.get("vpn", 0)
+            reasons.append("VPN")
         if flags.get("tor"):
-            score += w.get("tor", 0); reasons.append("Tor")
+            score += w.get("tor", 0)
+            reasons.append("Tor")
         if flags.get("mobile"):
-            score += w.get("mobile", 0); reasons.append("移动网络(较优)")
+            score += w.get("mobile", 0)
+            reasons.append("移动网络(较优)")
         if abuse_hit:
-            score += w.get("abuse", 0); reasons.append("有滥用记录")
+            score += w.get("abuse", 0)
+            reasons.append("有滥用记录")
         if "AI" in cat and cc in AI_RESTRICTED:
-            score += w.get("country_restricted", 0); reasons.append("所在国可能不在支持地区(%s)" % cc)
+            score += w.get("country_restricted", 0)
+            reasons.append("所在国可能不在支持地区(%s)" % cc)
         score = max(0, min(100, score))
         lvl, label = _platform_level(score)
         if not reasons:
@@ -159,6 +161,7 @@ def _platform_fit(flags, geo, net, scores, ip_type=""):
         out.append({"category": cat, "score": score, "level": lvl,
                     "label": label, "reason": ", ".join(reasons)})
     return out
+
 
 def _type_reason(ip_type):
     """无风险信号时，按 IP 类型给出中性描述，避免把企业/教育网误写成‘住宅’。"""
@@ -175,10 +178,12 @@ def _type_reason(ip_type):
         return "政府/机构网络"
     return "普通网络(类型未细分)"
 
+
 def _abuse_hit(scores):
     return bool(scores.get("spamhaus_malicious")) or \
         (scores.get("vt_malicious") or 0) > 0 or \
         (scores.get("abuse_confidence") or 0) >= 25 or bool(scores.get("ipsum_listed"))
+
 
 def compute_decisions(ip_type, flags, scores, geo):
     """把信号收敛成「能不能注册 / 养号 / 爬 / 支付 / 流媒体」的可执行建议。"""
@@ -197,7 +202,6 @@ def compute_decisions(ip_type, flags, scores, geo):
     def add(use, lvl, reason):
         out.append({"use": use, "level": lvl, "label": DECISION_LABEL[lvl], "reason": reason})
 
-    # 注册社媒/AI
     if anon:
         add("注册社媒/AI 账号", "no", "代理/VPN/Tor IP 极易被判异常、要求验证或封号")
     elif datacenter:
@@ -210,7 +214,6 @@ def compute_decisions(ip_type, flags, scores, geo):
     else:
         add("注册社媒/AI 账号", "warn", "网络类型未细分，建议先用浏览器环境实测")
 
-    # 长期养号
     if (residential or mobile) and not abuse:
         add("长期养号", "ok", "住宅/移动 IP + 无滥用，适合养号（务必保持出口稳定）")
     elif datacenter or anon:
@@ -220,7 +223,6 @@ def compute_decisions(ip_type, flags, scores, geo):
     else:
         add("长期养号", "warn", "存在风险信号，养号需谨慎")
 
-    # 爬虫/采集
     if datacenter and not abuse:
         add("爬虫/数据采集", "ok", "机房 IP 适合高并发采集（注意目标站反爬）")
     elif abuse:
@@ -228,13 +230,11 @@ def compute_decisions(ip_type, flags, scores, geo):
     else:
         add("爬虫/数据采集", "warn", "可用，但非机房 IP 做采集成本高/易触发")
 
-    # 电商/支付
     if datacenter or anon or abuse:
         add("电商/支付", "no", "风控最严，机房/代理/滥用 IP 通常不可用(规则推算)")
     else:
         add("电商/支付", "warn", "住宅/企业 IP 可试，但支付类仍需 KYC 与行为验证")
 
-    # 流媒体
     if vpn:
         add("流媒体解锁", "warn", "VPN 可能被封（Netflix 等），需实测")
     elif datacenter:
@@ -244,6 +244,7 @@ def compute_decisions(ip_type, flags, scores, geo):
     else:
         add("流媒体解锁", "warn", "非住宅/移动网络，流媒体解锁成功率一般")
     return out
+
 
 def compute_platforms(flags, geo, net, scores, ip_type=""):
     """按具体平台给可用度（基于平台规则库 × 类别基线分）。"""
@@ -260,6 +261,31 @@ def compute_platforms(flags, geo, net, scores, ip_type=""):
                     "note": cfg.get("note", "")})
     return out
 
+
+_EU_REGION_CC = {
+    "AT", "BE", "BG", "HR", "CY", "CZ", "DK", "EE", "FI", "FR", "DE", "GR",
+    "HU", "IE", "IT", "LV", "LT", "LU", "MT", "NL", "PL", "PT", "RO", "SK",
+    "SI", "ES", "SE", "GB", "UK", "CH", "NO", "IS", "UA", "RS", "MD", "AL",
+}
+
+
+def compute_origin_check(rdap_country, geo_country_code):
+    """对比 RDAP 登记国与地理定位国，辅助识别疑似原生 IP / 广播(跨区) IP（非商业原生认证）。"""
+    reg = (rdap_country or "").strip().upper()
+    geo = (geo_country_code or "").strip().upper()
+    if not reg or not geo or len(reg) != 2 or len(geo) != 2:
+        return {"status": "unknown", "registry_country": reg or None,
+                "geo_country": geo or None, "label": "未知（缺 RDAP 登记国或地理定位国）"}
+    if reg == geo:
+        return {"status": "native_match", "registry_country": reg, "geo_country": geo,
+                "label": "登记国(%s) = 定位国(%s)（疑似原生归属，非商业原生认证）" % (reg, geo)}
+    if reg == "EU" and geo in _EU_REGION_CC:
+        return {"status": "regional_eu", "registry_country": reg, "geo_country": geo,
+                "label": "登记为泛欧(EU)，定位为 %s（RIPE 区域分配）" % geo}
+    return {"status": "broadcast_mismatch", "registry_country": reg, "geo_country": geo,
+            "label": "登记国(%s) ≠ 定位国(%s)（疑似广播/跨区使用 IP）" % (reg, geo)}
+
+
 def aggregate(ip, results):
     get = {r["source"]: r for r in results}
     ok_count = sum(1 for r in results if r.get("ok"))
@@ -267,6 +293,7 @@ def aggregate(ip, results):
             for name in _sources.SOURCES}
 
     ipinfo, ipapi, ipwho = srcs["ipinfo"], srcs["ipapi"], srcs["ipwhois"]
+    ipquery = srcs["ipquery"]
     proxycheck, scam = srcs["proxycheck"], srcs["scamalytics"]
     iphub, abuse = srcs["iphub"], srcs["abuseipdb"]
     sfs = srcs["stopforumspam"]
@@ -277,43 +304,47 @@ def aggregate(ip, results):
 
     geo = _coherent_geo(srcs)
     asn_org = _pick(ipinfo.get("asn_org"), maxmind.get("asn_org"), ipapi.get("asn_org"),
-                    ipwho.get("org"),
+                    ipquery.get("asn_org"), ipwho.get("org"),
                     (("AS%s " % ipwho.get("asn")) if ipwho.get("asn") else None),
                     proxycheck.get("asn"))
-    isp = _pick(ipapi.get("isp"), ipwho.get("isp"), proxycheck.get("provider"), iphub.get("isp"))
+    isp = _pick(ipapi.get("isp"), ipwho.get("isp"), ipquery.get("isp"),
+                proxycheck.get("provider"), iphub.get("isp"))
     hostname = _pick(ipapi.get("hostname"), ipinfo.get("hostname"))
 
     conflicts = []
-    # 代理：优先专用代理库 proxycheck，其次 iphub，最后 ip-api
     proxy_votes = [
         ("proxycheck", proxycheck.get("proxy")),
         ("iphub", iphub.get("proxy")),
         ("ipapi", ipapi.get("proxy")),
+        ("ipquery", ipquery.get("proxy")),
     ]
     proxy = _vote(conflicts, "Proxy", proxy_votes)
-    # VPN
+
     vpn_votes = [
         ("proxycheck", proxycheck.get("vpn")),
         ("iphub", (True if iphub.get("block") in (1,) else None)),
+        ("ipquery", ipquery.get("vpn")),
     ]
     vpn = _vote(conflicts, "VPN", vpn_votes)
-    # 托管：ip-api 的 hosting 最直接，其次 proxycheck 类型，最后按组织关键字推断
+
     hosting_votes = [
         ("ipapi", ipapi.get("hosting")),
         ("proxycheck", proxycheck.get("hosting")),
         ("iphub", iphub.get("hosting")),
+        ("ipquery", ipquery.get("hosting")),
         ("ipinfo", _hosting_from_org(asn_org or isp)),
     ]
     hosting = _vote(conflicts, "Hosting", hosting_votes)
     cloud = detect_cloud(asn_org)
     if cloud:
-        hosting = True  # 已知云/机房厂商即机房
-    mobile = ipapi.get("mobile") if ipapi.get("mobile") is not None else None
-    # Tor：官方出口名单优先（权威）；无该源时回退到 AbuseIPDB / iphub 标记
+        hosting = True
+
+    mobile = _pick_bool(ipapi.get("mobile"), ipquery.get("mobile"))
     if bool(get.get("tor_exit") and get["tor_exit"]["ok"]):
         tor = bool(tor_exit.get("is_tor"))
     else:
-        tor = _pick_bool(abuse.get("is_tor"), iphub.get("tor"))
+        tor = _pick_bool(abuse.get("is_tor"), iphub.get("tor"), ipquery.get("tor"))
+
     ip_type = classify_ip_type(
         {"tor": tor, "vpn": vpn, "proxy": proxy, "hosting": hosting, "mobile": mobile},
         {"type": proxycheck.get("type")}, asn_org)
@@ -330,7 +361,6 @@ def aggregate(ip, results):
     spamhaus_policy = bool(spamhaus.get("policy")) if spamhaus_ok else None
     vt_mal = _to_int(vt.get("malicious")) if vt_ok else None
 
-    # 免 key 举报类渠道汇总
     sfs_freq = _to_int(sfs.get("frequency"))
     bl_attacks = _to_int(bl.get("attacks"))
     ipsum_listed = bool(ipsum.get("listed"))
@@ -343,7 +373,6 @@ def aggregate(ip, results):
     if ipsum_listed:
         free_pts = max(free_pts, min(50, 15 + (ipsum_score or 1) * 3))
 
-    # 权威滥用信号并入风险（Spamhaus / VirusTotal 权重最高）
     cands = []
     if abuse_conf is not None:
         cands.append(abuse_conf)
@@ -356,9 +385,9 @@ def aggregate(ip, results):
     risk_score, risk_level = compute_risk(fraud_score, abuse_for_risk, proxy, vpn, hosting,
                                            tor, mobile, free_pts)
 
-    # 置信度：只用"该字段适用来源"（字段级用途，而非全局权威排名）
     def _geo_val(s):
         return srcs[s].get("country_code") or srcs[s].get("country")
+
     geo_votes = [(s, _geo_val(s)) for s in FIELD_SOURCES["geo"]]
     if spamhaus_malicious or (vt_mal and vt_mal > 0):
         conf_abuse = {"level": "high", "note": "权威源命中"}
@@ -369,6 +398,7 @@ def aggregate(ip, results):
         conf_abuse = {"level": "unknown", "note": "权威源不可用(Spamhaus/VT)，无权威结论"}
     else:
         conf_abuse = {"level": "low", "note": "无命中≠安全"}
+
     confidence = {
         "geo": _conf_cat(geo_votes),
         "proxy": _conf_bool(proxy_votes),
@@ -388,8 +418,6 @@ def aggregate(ip, results):
     def _ok(src):
         return bool(get.get(src) and get[src]["ok"])
 
-    # 按维度判断"证据是否充分"，而不是按成功接口数量
-    geo_evidence = bool(geo.get("country"))
     type_evidence = (
         any(x is not None for x in (proxy, vpn, hosting, mobile))
         or bool(proxycheck.get("type"))
@@ -414,16 +442,23 @@ def aggregate(ip, results):
         confidence["hosting"] = {"level": "unknown", "n": 0}
     else:
         if not rep_evidence:
-            # 没有任何滥用/信誉来源成功 → 绝不能给出"干净/低风险"
             confidence["abuse"] = {"level": "unknown", "note": "无滥用/信誉来源成功，信誉未知"}
             if risk_level in ("clean", "low"):
                 risk_score, risk_level = None, "unknown"
         if not (type_evidence and rep_evidence):
-            # 证据不充分 → 不生成平台"绿色"建议
             platform_fit, platforms, decisions = [], [], []
 
     def _used(votes):
         return [SOURCE_LABEL.get(s, s) for s, v in votes if v is not None]
+
+    tor_sources = []
+    if _ok("tor_exit"):
+        tor_sources.append(SOURCE_LABEL.get("tor_exit", "tor_exit"))
+    else:
+        for s in ("abuseipdb", "iphub", "ipquery"):
+            if _ok(s) and srcs[s].get("is_tor" if s == "abuseipdb" else "tor") is not None:
+                tor_sources.append(SOURCE_LABEL.get(s, s))
+
     evidence = {
         "geo": {"sources": _used(geo_votes), "applicability": FIELD_APPLICABILITY["geo"],
                 "level": confidence["geo"].get("level"), "value": confidence["geo"].get("value")},
@@ -433,8 +468,7 @@ def aggregate(ip, results):
                 "level": confidence["vpn"].get("level"), "value": vpn},
         "hosting": {"sources": _used(hosting_votes), "applicability": FIELD_APPLICABILITY["hosting"],
                     "level": confidence["hosting"].get("level"), "value": hosting},
-        "tor": {"sources": ([SOURCE_LABEL.get("tor_exit", "tor_exit")]
-                            if (get.get("tor_exit") and get["tor_exit"]["ok"]) else []),
+        "tor": {"sources": tor_sources,
                 "applicability": FIELD_APPLICABILITY["tor"], "value": tor},
         "abuse": {"sources": [SOURCE_LABEL.get(s, s) for s in FIELD_SOURCES["abuse"] if _ok(s)],
                   "applicability": FIELD_APPLICABILITY["abuse"], "level": conf_abuse.get("level")},
@@ -444,38 +478,49 @@ def aggregate(ip, results):
                       "stale_seconds": r.get("stale_seconds")}
                      for r in results if r.get("cache_status") == "expired_refresh_failed"]
 
+    origin_check = compute_origin_check(
+        rdap.get("country") if _ok("rdap") else None,
+        geo.get("country_code") or confidence["geo"].get("value"),
+    )
+
     return {
         "ip": ip,
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "ip_type": ip_type,
+        "origin_check": origin_check,
         "geo": geo,
-        "network": {"asn_org": asn_org, "isp": isp, "hostname": hostname,
-                    "cloud": cloud,
-                    "usage_type": abuse.get("usage_type"), "type": proxycheck.get("type"),
-                    "registry": ({"handle": rdap.get("handle"), "name": rdap.get("name"),
-                                  "org": rdap.get("org"),
-                                  "range": ("%s - %s" % (rdap.get("start"), rdap.get("end"))
-                                            if rdap.get("start") else None),
-                                  "country": rdap.get("country")}
-                                 if get.get("rdap") and get["rdap"]["ok"] else {}),
-                    "routing": ({"prefix": bgp.get("prefix"), "announced": bgp.get("announced"),
-                                 "origin_asn": bgp.get("origin_asn"),
-                                 "origin_holder": bgp.get("origin_holder")}
-                                if get.get("ripe_bgp") and get["ripe_bgp"]["ok"] else {})},
+        "network": {
+            "asn_org": asn_org, "isp": isp, "hostname": hostname,
+            "cloud": cloud,
+            "usage_type": abuse.get("usage_type"), "type": proxycheck.get("type"),
+            "registry": ({"handle": rdap.get("handle"), "name": rdap.get("name"),
+                          "org": rdap.get("org"),
+                          "range": ("%s - %s" % (rdap.get("start"), rdap.get("end"))
+                                    if rdap.get("start") else None),
+                          "country": rdap.get("country")}
+                         if _ok("rdap") else {}),
+            "routing": ({"prefix": bgp.get("prefix"), "announced": bgp.get("announced"),
+                         "origin_asn": bgp.get("origin_asn"),
+                         "origin_holder": bgp.get("origin_holder"),
+                         "asns": bgp.get("asns") or []}
+                        if _ok("ripe_bgp") else {}),
+        },
         "flags": {"proxy": proxy, "vpn": vpn, "hosting": hosting, "mobile": mobile,
                   "tor": tor, "residential_proxy": iphub.get("residential_proxy")},
-        "scores": {"fraud_score": fraud_score, "fraud_risk": fraud_risk,
-                   "abuse_confidence": abuse_conf,
-                   "abuse_reports": _to_int(abuse.get("total_reports")),
-                   "proxycheck_risk": _to_int(proxycheck.get("risk")),
-                   "iphub_block": iphub.get("block"),
-                   "sfs_frequency": sfs_freq, "bl_attacks": bl_attacks,
-                   "ipsum_listed": ipsum_listed, "ipsum_score": ipsum_score,
-                   "spamhaus_listed": spamhaus_listed, "spamhaus_zones": spamhaus.get("zones"),
-                   "spamhaus_malicious": spamhaus_malicious, "spamhaus_policy": spamhaus_policy,
-                   "vt_malicious": vt_mal, "vt_reputation": vt.get("reputation"),
-                   "tor_official": (bool(tor_exit.get("is_tor"))
-                                    if get.get("tor_exit") and get["tor_exit"]["ok"] else None)},
+        "scores": {
+            "fraud_score": fraud_score, "fraud_risk": fraud_risk,
+            "abuse_confidence": abuse_conf,
+            "abuse_reports": _to_int(abuse.get("total_reports")),
+            "proxycheck_risk": _to_int(proxycheck.get("risk")),
+            "ipquery_risk": _to_int(ipquery.get("risk")),
+            "iphub_block": iphub.get("block"),
+            "sfs_frequency": sfs_freq, "bl_attacks": bl_attacks,
+            "ipsum_listed": ipsum_listed, "ipsum_score": ipsum_score,
+            "spamhaus_listed": spamhaus_listed, "spamhaus_zones": spamhaus.get("zones"),
+            "spamhaus_malicious": spamhaus_malicious, "spamhaus_policy": spamhaus_policy,
+            "vt_malicious": vt_mal, "vt_reputation": vt.get("reputation"),
+            "tor_official": (bool(tor_exit.get("is_tor")) if _ok("tor_exit") else None),
+        },
         "verdict": {"risk_score": risk_score, "risk_level": risk_level,
                     "label": risk_label(risk_level)},
         "confidence": confidence,
@@ -488,6 +533,7 @@ def aggregate(ip, results):
         "sources": results,
     }
 
+
 def _pick_bool(*vals):
     for v in vals:
         if v is True:
@@ -497,6 +543,7 @@ def _pick_bool(*vals):
             return False
     return None
 
+
 def _hosting_from_org(s):
     if not s:
         return None
@@ -504,11 +551,13 @@ def _hosting_from_org(s):
     return True if any(k in low for k in CLOUD_HINTS) else None
 
 
-_ORG_CLOUD = (("amazon", "AWS"), ("aws", "AWS"), ("google", "Google"), ("microsoft", "Microsoft Azure"),
-              ("azure", "Microsoft Azure"), ("cloudflare", "Cloudflare"), ("digitalocean", "DigitalOcean"),
-              ("ovh", "OVH"), ("hetzner", "Hetzner"), ("vultr", "Vultr"), ("oracle", "Oracle Cloud"),
-              ("alibaba", "Alibaba Cloud"), ("aliyun", "Alibaba Cloud"), ("tencent", "Tencent Cloud"),
-              ("linode", "Akamai/Linode"), ("akamai", "Akamai"), ("contabo", "Contabo"))
+_ORG_CLOUD = (
+    ("amazon", "AWS"), ("aws", "AWS"), ("google", "Google"), ("microsoft", "Microsoft Azure"),
+    ("azure", "Microsoft Azure"), ("cloudflare", "Cloudflare"), ("digitalocean", "DigitalOcean"),
+    ("ovh", "OVH"), ("hetzner", "Hetzner"), ("vultr", "Vultr"), ("oracle", "Oracle Cloud"),
+    ("alibaba", "Alibaba Cloud"), ("aliyun", "Alibaba Cloud"), ("tencent", "Tencent Cloud"),
+    ("linode", "Akamai/Linode"), ("akamai", "Akamai"), ("contabo", "Contabo"),
+)
 
 
 def detect_cloud(asn_org):
@@ -524,6 +573,7 @@ def detect_cloud(asn_org):
         if k in low:
             return v
     return None
+
 
 def classify_ip_type(flags, net, asn_org):
     """把 IP 归类为住宅/移动/机房/企业/教育/政府/Tor/VPN/代理。"""
@@ -548,6 +598,7 @@ def classify_ip_type(flags, net, asn_org):
     if ptype in ("residential", "isp"):
         return "住宅/ISP"
     return "住宅/普通ISP（推断）"
+
 
 def compute_risk(fraud, abuse, proxy, vpn, hosting, tor, mobile, free_pts=0):
     """经验加权「规则分」（权重见 RISK_W_*，非校准概率、非概率百分比）。
@@ -576,6 +627,7 @@ def compute_risk(fraud, abuse, proxy, vpn, hosting, tor, mobile, free_pts=0):
         level = "high"
     return score, level
 
+
 def risk_label(level):
     return {
         "clean": "\U0001F7E2 干净 / 低风险",
@@ -585,6 +637,7 @@ def risk_label(level):
         "unknown": "\u26AA 数据不足 / 无法判定",
     }.get(level, level)
 
+
 def _local_agg(ip):
     """私有/环回/保留/CGNAT 等非公网地址：不向公共信誉接口发送，直接本地判定。"""
     geo = {"country": None, "country_code": None, "region": None, "city": None,
@@ -592,17 +645,25 @@ def _local_agg(ip):
     conf = {k: {"level": "unknown", "n": 0} for k in ("geo", "proxy", "vpn", "hosting")}
     conf["abuse"] = {"level": "unknown", "note": "本地/保留地址，无需公网查询"}
     return {
-        "ip": ip, "ip_type": "私有/保留地址（本地）", "geo": geo,
-        "network": {"asn_org": None, "isp": None, "hostname": None, "usage_type": None, "type": None},
+        "ip": ip,
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "ip_type": "私有/保留地址（本地）",
+        "origin_check": {"status": "unknown", "registry_country": None, "geo_country": None,
+                         "label": "本地/保留地址，无公网登记归属"},
+        "geo": geo,
+        "network": {"asn_org": None, "isp": None, "hostname": None, "cloud": None,
+                    "usage_type": None, "type": None, "registry": {}, "routing": {}},
         "flags": {"proxy": None, "vpn": None, "hosting": None, "mobile": None,
                   "tor": None, "residential_proxy": None},
         "scores": {k: None for k in (
-            "fraud_score", "fraud_risk", "abuse_confidence", "abuse_reports", "proxycheck_risk",
-            "iphub_block", "sfs_frequency", "bl_attacks", "ipsum_listed", "ipsum_score",
-            "spamhaus_listed", "spamhaus_zones", "spamhaus_malicious", "spamhaus_policy",
-            "vt_malicious", "vt_reputation")},
+            "fraud_score", "fraud_risk", "abuse_confidence", "abuse_reports",
+            "proxycheck_risk", "ipquery_risk", "iphub_block", "sfs_frequency",
+            "bl_attacks", "ipsum_listed", "ipsum_score", "spamhaus_listed",
+            "spamhaus_zones", "spamhaus_malicious", "spamhaus_policy",
+            "vt_malicious", "vt_reputation", "tor_official")},
         "verdict": {"risk_score": None, "risk_level": "unknown", "label": "⚪ 本地/保留地址，跳过公网查询"},
-        "confidence": conf, "platform_fit": [], "platforms": [], "decisions": [],
+        "confidence": conf, "evidence": {}, "stale_sources": [],
+        "platform_fit": [], "platforms": [], "decisions": [],
         "conflicts": [], "sources": [],
     }
 
@@ -612,7 +673,7 @@ def _nonempty(v):
         return False
     if isinstance(v, (list, dict)) and len(v) == 0:
         return False
-    return True  # 注意：False 是有效数据（明确的"否"）
+    return True
 
 
 def _has_fields(d):
@@ -622,29 +683,31 @@ def _has_fields(d):
     return any(_nonempty(v) for v in d.values())
 
 
-def check_ip(ip, only=None, timeout=DEFAULT_TIMEOUT, refresh=False):
+def check_ip(ip, only=None, timeout=DEFAULT_TIMEOUT, refresh=False, no_cache=False):
     # 非公网地址（私网/环回/保留/CGNAT）不发外网查询
     try:
-        from ipaddress import ip_address as _ipa
-        if not _ipa(ip).is_global:
+        if not ipaddress.ip_address(ip).is_global:
             return _local_agg(ip)
     except ValueError:
         pass
     names = [s for s in (only or _sources.ALL_SOURCES) if s in _sources.SOURCES]
     results = []
-    with cf.ThreadPoolExecutor(max_workers=len(names)) as ex:
-        futs = {ex.submit(_cache.fetch, n, ip, _sources.SOURCES[n], timeout, refresh, _has_fields): n
-                for n in names}
+    with cf.ThreadPoolExecutor(max_workers=max(1, len(names))) as ex:
+        futs = {
+            ex.submit(_cache.fetch, n, ip, _sources.SOURCES[n], timeout, refresh, _has_fields, no_cache): n
+            for n in names
+        }
         for fut in cf.as_completed(futs):
             results.append(fut.result())
-    # 保持稳定顺序
     order = {n: i for i, n in enumerate(_sources.ALL_SOURCES)}
     results.sort(key=lambda r: order.get(r["source"], 99))
     return aggregate(ip, results)
 
 
-__all__ = ['_coherent_geo', '_vote', '_conf_bool', '_conf_cat', '_platform_level', '_platform_fit', '_type_reason', '_abuse_hit', 'compute_decisions', 'compute_platforms', 'aggregate', '_pick_bool', '_hosting_from_org', 'classify_ip_type', 'compute_risk', 'risk_label', 'check_ip', '_local_agg', '_has_fields', '_nonempty', 'detect_cloud']
-
-
-
-
+__all__ = [
+    "_coherent_geo", "_vote", "_conf_bool", "_conf_cat", "_platform_level",
+    "_platform_fit", "_type_reason", "_abuse_hit", "compute_decisions",
+    "compute_platforms", "compute_origin_check", "aggregate", "_pick_bool",
+    "_hosting_from_org", "classify_ip_type", "compute_risk", "risk_label",
+    "check_ip", "_local_agg", "_has_fields", "_nonempty", "detect_cloud",
+]

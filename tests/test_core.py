@@ -86,6 +86,20 @@ class TestParsers(unittest.TestCase):
         self.assertEqual(d["country_code"], "JP")
         self.assertEqual(d["city"], "Kawasaki")
 
+    def test_ipquery(self):
+        obj = {"ip": "8.8.8.8", "isp": {"asn": "AS15169", "org": "Google LLC", "isp": "Google LLC"},
+               "location": {"country": "United States", "country_code": "US", "city": "Mountain View",
+                            "state": "California", "latitude": 37.4, "longitude": -122.1,
+                            "timezone": "America/Los_Angeles"},
+               "risk": {"is_mobile": False, "is_vpn": False, "is_tor": False,
+                        "is_proxy": False, "is_datacenter": True, "risk_score": 0}}
+        with mock.patch.object(S, "http_get", fake_get_json(obj)):
+            d = ic.src_ipquery("8.8.8.8", 5)
+        self.assertEqual(d["country_code"], "US")
+        self.assertTrue(d["hosting"])
+        self.assertFalse(d["vpn"])
+        self.assertEqual(d["asn_org"], "AS15169 Google LLC")
+
     def test_scamalytics_html(self):
         html = "<div>Fraud Score: 42</div><span>High Risk</span>"
         with mock.patch.object(S, "http_get", fake_get_text(html)), \
@@ -121,7 +135,7 @@ class TestParsers(unittest.TestCase):
 
     def test_spamhaus_fakeip_untrusted(self):
         # Fake-IP DNS 返回 198.18.x；DoH 无权威否定 -> 结果未知（不得当未命中）
-        with mock.patch.object(S, "_dns_query_a", lambda *a, **k: "198.18.0.1"), \
+        with mock.patch.object(S, "_dns_query_a", lambda *a, **k: "198.18.0.15"), \
                 mock.patch.object(S, "_doh_query_a", lambda *a, **k: ("nxdomain", None)):
             with self.assertRaises(RuntimeError) as cm:
                 ic.src_spamhaus("1.2.3.4", 5)
@@ -129,7 +143,7 @@ class TestParsers(unittest.TestCase):
 
     def test_spamhaus_fakeip_doh_positive_rescued(self):
         # Fake-IP 时 DoH 命中恶意名单 -> 采信为命中（via=doh），不当未知
-        with mock.patch.object(S, "_dns_query_a", lambda *a, **k: "198.18.0.1"), \
+        with mock.patch.object(S, "_dns_query_a", lambda *a, **k: "198.18.0.15"), \
                 mock.patch.object(S, "_doh_query_a", lambda *a, **k: ("a", "127.0.0.2")):
             d = ic.src_spamhaus("1.2.3.4", 5)
         self.assertTrue(d["malicious"])
@@ -315,6 +329,62 @@ class TestProbe(unittest.TestCase):
             {"node": "c", "region": 0, "fail": 0, "stable": False, "challenge": 0, "avg_tls_ms": 50},
         ]
         self.assertEqual(C._recommend_nodes(nodes), "b")  # b 稳定且无地区限制，优于不稳定的 c
+
+    def test_recommend_nodes_proxy_latency(self):
+        import ipcheck_lib.cli as C
+        nodes = [
+            {"node": "http://p1:8080", "region": 0, "fail": 0, "stable": True, "challenge": 0,
+             "avg_tls_ms": None, "avg_latency_ms": 420},
+            {"node": "http://p2:8080", "region": 0, "fail": 0, "stable": True, "challenge": 0,
+             "avg_tls_ms": None, "avg_latency_ms": 130},
+        ]
+        self.assertEqual(C._recommend_nodes(nodes), "http://p2:8080")
+
+    def test_moas_bgp_rendering(self):
+        results = [{"source": "ripe_bgp", "ok": True,
+                    "data": {"announced": True, "prefix": "203.0.113.0/24",
+                             "origin_asn": 64512, "origin_holder": "A",
+                             "asns": [{"asn": 64512, "holder": "A"}, {"asn": 64513, "holder": "B"}]},
+                    "error": None}]
+        agg = ic.aggregate("203.0.113.10", results)
+        txt = ic.render_report(agg, color=False)
+        self.assertIn("MOAS", txt)
+        self.assertIn("AS64513", txt)
+
+    def test_export_html_xss_escaped_and_markdown(self):
+        agg = ic.aggregate("203.0.113.10", [{"source": "ipinfo", "ok": True,
+                                             "data": {"country": "US", "country_code": "US",
+                                                      "asn_org": "AS64512 <script>alert(1)</script>"},
+                                             "error": None}])
+        html_out = ic.render_html(agg)
+        self.assertNotIn("<script>alert(1)</script>", html_out)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html_out)
+        md_out = ic.render_markdown(agg)
+        self.assertIn("## `203.0.113.10`", md_out)
+
+    def test_resolve_target_fakeip_falls_back_to_doh(self):
+        import ipcheck_lib.cli as C
+        fake_info = [(2, 1, 6, "", ("198.18.0.32", 0))]
+        with mock.patch.object(C.socket, "getaddrinfo", lambda *a, **k: fake_info), \
+                mock.patch.object(S, "_doh_query_a", lambda host, t: ("a", "8.8.8.8")):
+            ip, src = C._resolve_target("https://dns.google/resolve", allow_resolve=True)
+        self.assertEqual(ip, "8.8.8.8")
+        self.assertIn("dns.google", src)
+        self.assertIn("DoH", src)
+
+    def test_origin_check_native_vs_broadcast_and_eu(self):
+        self.assertEqual(ic.compute_origin_check("US", "US")["status"], "native_match")
+        self.assertEqual(ic.compute_origin_check("GB", "JP")["status"], "broadcast_mismatch")
+        self.assertEqual(ic.compute_origin_check("EU", "DE")["status"], "regional_eu")
+        self.assertEqual(ic.compute_origin_check(None, "US")["status"], "unknown")
+
+    def test_cidr_expand_and_stdin_extract(self):
+        import ipcheck_lib.cli as C
+        self.assertEqual(C._expand_cidr("203.0.113.0/30"), ["203.0.113.1", "203.0.113.2"])
+        with self.assertRaises(ValueError):
+            C._expand_cidr("10.0.0.0/16")
+        extracted = C._extract_stdin_ips("err from 8.8.8.8 and 1.1.1.1 dup 8.8.8.8 bad 999.1.1.1")
+        self.assertEqual(extracted, ["8.8.8.8", "1.1.1.1"])
 
     def test_generated_at_present(self):
         agg = ic.aggregate("1.2.3.4", [])

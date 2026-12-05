@@ -1,21 +1,9 @@
 # -*- coding: utf-8 -*-
-# 由 tools/make_pkg.py 从 ipcheck.py 自动拆分生成，请勿手改结构注释。
-import argparse
-import concurrent.futures as cf
-import csv
+"""render.py — 终端报告、简报与 JSON 渲染。"""
 import json
-import os
-import re
-import socket
-import ssl
-import sys
-import tempfile
-import threading
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
-from ipcheck_lib.constants import *  # noqa: F401,F403
+
+from ipcheck_lib.constants import SOURCE_LABEL
+
 
 def render_platforms(agg):
     rows = agg.get("platforms") or []
@@ -26,11 +14,13 @@ def render_platforms(agg):
         lines.append("  %s  %-18s %s" % (r["label"], r["platform"], r["note"]))
     return "\n".join(lines)
 
+
 def render_regions(reg):
-    lines = ["服务地区可用性(按 IP 所在国 %s，近似，以官方为准):" % (reg.get("country") or "?"), ]
+    lines = ["服务地区可用性(按 IP 所在国 %s，近似，以官方为准):" % (reg.get("country") or "?")]
     for s in reg.get("services", []):
         lines.append("  %s  %-16s %s" % (s["label"], s["service"], s["note"]))
     return "\n".join(lines)
+
 
 def render_env(env):
     lines = []
@@ -55,6 +45,7 @@ def render_env(env):
     else:
         lines.append("  结论: ⚠️ 环境不一致，易被平台风控识别")
     return "\n".join(lines)
+
 
 class C:
     def __init__(self, enabled=True):
@@ -84,6 +75,7 @@ class C:
     def cyan(self, s):
         return self._w("36", s)
 
+
 def _fmt_bool(v):
     if v is True:
         return "是"
@@ -91,15 +83,22 @@ def _fmt_bool(v):
         return "否"
     return "未知"
 
+
 def _color_level(c, level, s):
     return {"clean": c.green, "low": c.yellow, "medium": c.orange, "high": c.red}.get(level, str)(s)
+
 
 def render_report(agg, color=True):
     c = C(color)
     geo, net, fl, sc, vd = agg["geo"], agg["network"], agg["flags"], agg["scores"], agg["verdict"]
     lines = []
     lines.append(c.b("=" * 60))
-    lines.append(c.b("IP 信誉检测报告  ") + c.cyan(agg["ip"]))
+    title = "IP 信誉检测报告  " + c.cyan(agg["ip"])
+    if agg.get("redacted"):
+        title += c.dim("  [已脱敏]")
+    if agg.get("resolved_from"):
+        title += c.dim("  (解析自 %s)" % agg["resolved_from"])
+    lines.append(c.b(title))
     lines.append(c.b("=" * 60))
     if agg.get("generated_at"):
         lines.append(c.dim("查询时间    : " + str(agg["generated_at"]) + "（各源响应时间见 JSON sources.query_time）"))
@@ -115,15 +114,24 @@ def render_report(agg, color=True):
     if net.get("type"):
         lines.append("网络类型    : " + str(net["type"]) + ((" / 用途:" + str(net["usage_type"])) if net.get("usage_type") else ""))
     lines.append("IP 类型     : " + (agg.get("ip_type") or "-"))
+    oc = agg.get("origin_check") or {}
+    if oc.get("status") and oc["status"] != "unknown":
+        lines.append("归属一致    : " + str(oc.get("label") or "-"))
     reg = net.get("registry") or {}
     if reg.get("handle") or reg.get("org") or reg.get("name"):
         lines.append("登记(RDAP)  : %s / %s / %s" % (
             reg.get("handle") or "-", reg.get("range") or "-", reg.get("org") or reg.get("name") or "-"))
     rt = net.get("routing") or {}
     if rt.get("prefix") or rt.get("origin_asn") is not None:
-        lines.append("路由(BGP)   : %s announced=%s origin AS%s (%s)" % (
-            rt.get("prefix") or "-", rt.get("announced"), rt.get("origin_asn") or "?",
-            rt.get("origin_holder") or "-"))
+        asns = rt.get("asns") or []
+        if len(asns) > 1:
+            origins = ", ".join("AS%s(%s)" % (a.get("asn") or "?", a.get("holder") or "-") for a in asns)
+            lines.append("路由(BGP)   : %s announced=%s MOAS 多起源: %s" % (
+                rt.get("prefix") or "-", rt.get("announced"), origins))
+        else:
+            lines.append("路由(BGP)   : %s announced=%s origin AS%s (%s)" % (
+                rt.get("prefix") or "-", rt.get("announced"), rt.get("origin_asn") or "?",
+                rt.get("origin_holder") or "-"))
     lines.append("-" * 60)
     lines.append("代理 Proxy  : " + _fmt_bool(fl.get("proxy")) +
                  "    VPN: " + _fmt_bool(fl.get("vpn")) +
@@ -176,9 +184,9 @@ def render_report(agg, color=True):
     def _cl(k):
         return {"high": "高", "medium": "中", "low": "低", "unknown": "未知"}.get(
             (conf.get(k) or {}).get("level"), "-")
+
     lines.append("置信度      : 地理:%s  代理:%s  VPN:%s  托管:%s  滥用:%s"
                  % (_cl("geo"), _cl("proxy"), _cl("vpn"), _cl("hosting"), _cl("abuse")))
-    # 逐字段证据（支持/反对 + 强度）——可追溯
     ev = []
     for label, key in (("代理", "proxy"), ("VPN", "vpn"), ("托管", "hosting"), ("地理", "geo")):
         cc = conf.get(key) or {}
@@ -218,8 +226,8 @@ def render_report(agg, color=True):
         for d in dec:
             lines.append("  %s  %-14s %s" % (d["label"], d["use"], d["reason"]))
         lines.append("-" * 60)
-    ok = [SOURCE_LABEL[r["source"]] for r in agg["sources"] if r["ok"]]
-    bad = [SOURCE_LABEL[r["source"]] + "(" + (r["error"] or "失败") + ")"
+    ok = [SOURCE_LABEL.get(r["source"], r["source"]) for r in agg["sources"] if r["ok"]]
+    bad = [SOURCE_LABEL.get(r["source"], r["source"]) + "(" + (r["error"] or "失败") + ")"
            for r in agg["sources"] if not r["ok"]]
     lines.append("数据源 成功 : " + (", ".join(ok) if ok else "无"))
     if bad:
@@ -227,12 +235,14 @@ def render_report(agg, color=True):
     cs = {}
     for r in agg["sources"]:
         cs[r.get("cache_status")] = cs.get(r.get("cache_status"), 0) + 1
-    if cs.get("valid") or cs.get("expired_refresh_failed"):
+    if cs.get("valid") or cs.get("expired_refresh_failed") or cs.get("bypassed"):
         parts = []
         if cs.get("valid"):
             parts.append("%d 项来自有效缓存(时间见 JSON)" % cs["valid"])
         if cs.get("expired_refresh_failed"):
             parts.append("%d 项过期且刷新失败" % cs["expired_refresh_failed"])
+        if cs.get("bypassed"):
+            parts.append("无痕模式(--no-cache，未读写磁盘缓存)")
         lines.append("缓存        : " + "；".join(parts))
     stale = agg.get("stale_sources") or []
     if stale:
@@ -252,6 +262,7 @@ def render_report(agg, color=True):
     lines.append(c.b("=" * 60))
     return "\n".join(lines)
 
+
 def render_brief(agg):
     """一行式简报，便于快速扫读。"""
     geo, net, fl, sc, vd = agg["geo"], agg["network"], agg["flags"], agg["scores"], agg["verdict"]
@@ -270,10 +281,17 @@ def render_brief(agg):
         "ipsum:%s" % ("命中" if sc.get("ipsum_listed") else ("未" if sc.get("ipsum_listed") is not None else "-")),
         risk_txt,
     ]
+    oc = agg.get("origin_check") or {}
+    if oc.get("status") == "broadcast_mismatch":
+        parts.insert(4, "广播(%s->%s)" % (oc.get("registry_country") or "?", oc.get("geo_country") or "?"))
     return " | ".join(parts)
+
 
 def render_json(agg):
     return json.dumps(agg, ensure_ascii=False, indent=2)
 
 
-__all__ = ['render_platforms', 'render_regions', 'render_env', 'C', '_fmt_bool', '_color_level', 'render_report', 'render_brief', 'render_json']
+__all__ = [
+    "render_platforms", "render_regions", "render_env", "C",
+    "_fmt_bool", "_color_level", "render_report", "render_brief", "render_json",
+]

@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ip-reputation-check"
+version = "2.0.0"
+description = "Multi-source IP reputation screening, evidence grading, privacy-hardened CLI, and optional real probe."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.8"
+authors = [{name = "FelixDSH"}]
+dependencies = []
+
+[project.optional-dependencies]
+geoip = ["maxminddb>=2.0"]
+browser = ["playwright>=1.40"]
+
+[project.scripts]
+ipcheck = "ipcheck_lib.cli:main"
+ipcheck-gateway = "gateway:main"
+
+[tool.setuptools]
+package-dir = {"" = "scripts"}
+py-modules = ["ipcheck", "gateway"]
+
+[tool.setuptools.packages.find]
+where = ["scripts"]
+include = ["ipcheck_lib*"]

@@ -17,9 +17,11 @@ iphub_browser.py — iphub 游客接口「人工过验证」兜底
   python iphub_browser.py 8.8.8.8 --timeout 240
 """
 import argparse
+import ipaddress
 import json
 import sys
 import time
+import urllib.parse
 
 
 def main():
@@ -27,6 +29,12 @@ def main():
     ap.add_argument("ip")
     ap.add_argument("--timeout", type=int, default=180, help="等待人工验证的秒数")
     args = ap.parse_args()
+
+    try:
+        ip = ipaddress.ip_address(args.ip.strip()).compressed
+    except ValueError:
+        print("非法 IP: %s" % args.ip, file=sys.stderr)
+        return 2
 
     try:
         from playwright.sync_api import sync_playwright
@@ -58,22 +66,20 @@ def main():
 
         print("打开 iphub ... 若出现『人机验证』，请在浏览器窗口里完成勾选。")
         try:
-            page.goto("https://iphub.info/?ip=%s" % args.ip,
+            page.goto("https://iphub.info/?ip=%s" % urllib.parse.quote(ip, safe=":"),
                       wait_until="domcontentloaded", timeout=45000)
         except Exception:
             pass
 
-        # 先自动填入并点击一次 Lookup
         page.wait_for_timeout(2500)
         try:
-            page.fill("#lookupInput", args.ip)
+            page.fill("#lookupInput", ip)
             page.click("button[type=submit]")
         except Exception:
             pass
 
         deadline = time.time() + args.timeout
         while time.time() < deadline and "body" not in result:
-            # 轮询页面里的 JSON 展示区
             try:
                 txt = page.inner_text("#lookupJson")
                 if "{" in txt and '"error"' not in txt:
@@ -89,7 +95,6 @@ def main():
     if not body:
         print("未取到结果（可能未在限定时间内完成验证）。可增大 --timeout 后重试。")
         return 2
-    # 尽量净化成合法 JSON 输出
     try:
         print(json.dumps(json.loads(body), ensure_ascii=False, indent=2))
     except Exception:

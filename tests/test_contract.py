@@ -212,6 +212,12 @@ class TestJsonSourceContracts(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 ic.src_dbip("1.2.3.4", 5)
 
+    def test_ipquery_bad_responses(self):
+        for body in ('{}', '{"error":"rate limit"}', '{"ip":"9.9.9.9","location":{"country":"US"}}'):
+            with mock.patch.object(S, "http_get", fake(body)):
+                with self.assertRaises(RuntimeError):
+                    ic.src_ipquery("1.2.3.4", 5)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

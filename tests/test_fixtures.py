@@ -62,6 +62,12 @@ class TestFixtures(unittest.TestCase):
             d = ic.src_dbip("8.8.8.8", 5)
         self.assertEqual((d["country_code"], d["city"]), ("US", "Mountain View"))
 
+    def test_ipquery(self):
+        with mock.patch.object(S, "http_get", fake(load("ipquery.json"))):
+            d = ic.src_ipquery("8.8.8.8", 5)
+        self.assertEqual((d["country_code"], d["city"], d["hosting"], d["vpn"]),
+                         ("US", "Mountain View", True, False))
+
     def test_rdap(self):
         with mock.patch.object(S, "http_get", fake(load("rdap.json"))):
             d = ic.src_rdap("8.8.8.8", 5)
