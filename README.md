@@ -146,7 +146,7 @@ tests/  test_core / test_cache / test_privacy / test_counterexamples / test_fixt
 python scripts/selfcheck.py     # 全部离线测试（含隐私回归）+ 在线冒烟
 ```
 
-离线套件：core / cache / privacy（隐私与凭据泄露回归）/ counterexamples（审计反例）/ fixtures（固定样本）/ contract（异常页与坏数据）/ docs（文档漂移）/ consistency（类型×文案）。CI 覆盖 Python 3.9/3.10/3.12 + Windows。
+离线套件：core / cache / privacy（隐私与凭据泄露回归）/ counterexamples（审计反例）/ fixtures（固定样本）/ contract（异常页与坏数据）/ docs（文档漂移）/ consistency（类型×文案）。CI 覆盖 Python 3.10/3.11/3.12 + Windows。
 
 ## 能力边界
 
