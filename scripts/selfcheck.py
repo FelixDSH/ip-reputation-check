@@ -63,6 +63,11 @@ def live_smoke():
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     offline = "--offline" in sys.argv
     print("== selfcheck ==")
     fails = run_tests()

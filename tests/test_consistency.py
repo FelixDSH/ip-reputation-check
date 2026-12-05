@@ -111,6 +111,11 @@ def run():
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     run()
     if failures:
         print("❌ 一致性自检失败 %d 项：" % len(failures))

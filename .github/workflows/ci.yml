@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+env:
+  PYTHONUTF8: "1"
+
 jobs:
   test:
     runs-on: ${{ matrix.os }}
@@ -11,7 +14,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, py: "3.8" }
+          - { os: ubuntu-latest, py: "3.9" }
           - { os: ubuntu-latest, py: "3.10" }
           - { os: ubuntu-latest, py: "3.12" }
           - { os: windows-latest, py: "3.12" }

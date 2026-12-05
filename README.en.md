@@ -82,7 +82,7 @@ Respect terms of service / API policy / data license; `robots.txt` applies to cr
 
 ## Tests
 
-`python scripts/selfcheck.py` runs all offline suites (core/cache/privacy/counterexamples/fixtures/contract/docs/consistency) + live smoke. CI covers Python 3.8/3.10/3.12 + Windows.
+`python scripts/selfcheck.py` runs all offline suites (core/cache/privacy/counterexamples/fixtures/contract/docs/consistency) + live smoke. CI covers Python 3.9/3.10/3.12 + Windows.
 
 ## Boundaries
 
